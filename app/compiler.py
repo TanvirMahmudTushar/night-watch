@@ -34,8 +34,8 @@ PROVIDERS_DEF = [
     ("GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash"),
     ("OPENAI_API_KEY", "https://api.openai.com/v1", "gpt-4.1"),
 ]
-DEFAULT_MODELS = {"GROQ": "openai/gpt-oss-120b,qwen/qwen3.8-27b,openai/gpt-oss-20b"}
-CHUNK = 6            # rules per LLM request
+DEFAULT_MODELS = {"GROQ": "openai/gpt-oss-120b,openai/gpt-oss-20b"}
+CHUNK = 10           # rules per LLM request
 OVERALL_S = 45.0     # keep trying this long in the background
 
 
@@ -337,7 +337,7 @@ class Compiler:
             "response_format": {"type": "json_object"},
         }
         if "gpt-oss" in p.model:
-            body["reasoning_effort"] = os.getenv("REASONING_EFFORT", "medium")
+            body["reasoning_effort"] = os.getenv("REASONING_EFFORT", "low")
             body["seed"] = 7
         t0 = time.monotonic()
         r = await self.client.post(
