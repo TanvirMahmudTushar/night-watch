@@ -1,0 +1,356 @@
+"""English rule text -> compiled rule, via an OpenAI-compatible LLM.
+
+* Cached by exact rule text (in memory + JSON file), so a text is compiled
+  once and always means the same thing afterwards.
+* Concurrent compiles of the same text share one in-flight request.
+* Provider chain (Groq, Cerebras, OpenRouter, Gemini, OpenAI, ... whichever
+  keys are configured): on 429 / error the next provider is tried.
+* Every model answer is validated structurally; invalid answers are retried
+  with the error fed back.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import re
+import time
+from pathlib import Path
+
+import httpx
+
+from .keywords import ALIASES, DECISIONS, OPERATORS, REASONS
+from .prompt import SYSTEM_PROMPT
+
+log = logging.getLogger("nightwatch.compiler")
+
+PROVIDERS_DEF = [
+    # env key,            base url,                                           default model
+    ("GROQ_API_KEY", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b"),
+    ("CEREBRAS_API_KEY", "https://api.cerebras.ai/v1", "gpt-oss-120b"),
+    ("OPENROUTER_API_KEY", "https://openrouter.ai/api/v1", "openai/gpt-oss-120b"),
+    ("GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash"),
+    ("OPENAI_API_KEY", "https://api.openai.com/v1", "gpt-4.1"),
+]
+CHUNK = 6            # rules per LLM request
+OVERALL_S = 45.0     # keep trying this long in the background
+
+
+class Provider:
+    def __init__(self, name: str, base: str, key: str, model: str):
+        self.name, self.base, self.key, self.model = name, base, key, model
+        self.cooldown_until = 0.0
+        self.sem = asyncio.Semaphore(int(os.getenv("LLM_CONCURRENCY", "8")))
+
+    def available(self) -> bool:
+        return time.monotonic() >= self.cooldown_until
+
+
+def load_providers() -> list[Provider]:
+    out = []
+    for env, base, model in PROVIDERS_DEF:
+        key = os.getenv(env)
+        if key:
+            prefix = env.replace("_API_KEY", "")
+            out.append(Provider(prefix.lower(), os.getenv(prefix + "_BASE_URL", base), key,
+                                os.getenv(prefix + "_MODEL", model)))
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# validation / normalisation of a compiled rule
+# --------------------------------------------------------------------------- #
+class BadRule(Exception):
+    pass
+
+
+def _norm_value(v):
+    if isinstance(v, float) and v.is_integer():
+        return int(v)
+    if isinstance(v, list):
+        return [_norm_value(x) for x in v]
+    return v
+
+
+def norm_cond(c, depth=0):
+    if depth > 12 or not isinstance(c, dict):
+        raise BadRule(f"condition must be an object, got {c!r}")
+    for k in ("all", "any"):
+        if k in c:
+            kids = c[k]
+            if not isinstance(kids, list):
+                raise BadRule(f"'{k}' must be a list")
+            return {k: [norm_cond(x, depth + 1) for x in kids]}
+    if "not" in c:
+        return {"not": norm_cond(c["not"], depth + 1)}
+    if "fact" in c:
+        fact, op = c.get("fact"), c.get("op")
+        if not isinstance(fact, str) or not fact:
+            raise BadRule("leaf needs a fact name")
+        fact = ALIASES.get(fact.strip(), fact.strip())
+        if op not in OPERATORS:
+            raise BadRule(f"unknown operator {op!r}")
+        value = _norm_value(c.get("value"))
+        if op in ("in", "not_in", "contains_any") and not isinstance(value, list):
+            raise BadRule(f"operator {op} needs an array value")
+        if op in ("gt", "gte", "lt", "lte") and (isinstance(value, bool) or not isinstance(value, (int, float))):
+            raise BadRule(f"operator {op} needs a number")
+        if op == "is_missing":
+            value = None
+        return {"fact": fact, "op": op, "value": value}
+    raise BadRule(f"unrecognised condition {c!r}")
+
+
+def norm_rule(r: dict) -> dict:
+    if not isinstance(r, dict):
+        raise BadRule("rule must be an object")
+    then = r.get("then")
+    if not isinstance(then, dict):
+        raise BadRule("missing 'then'")
+    dec = str(then.get("decision", "")).upper()
+    reason = str(then.get("reason", "NONE")).upper()
+    if dec not in DECISIONS:
+        raise BadRule(f"bad decision {dec}")
+    if reason not in REASONS:
+        raise BadRule(f"bad reason {reason}")
+    freeze = then.get("freeze", False) is True and dec == "DECLINE"
+    stop = r.get("stop")
+    if not isinstance(stop, bool):
+        raise BadRule("'stop' must be boolean")
+    return {"when": norm_cond(r.get("when")),
+            "then": {"decision": dec, "reason": reason, "freeze": freeze},
+            "stop": stop}
+
+
+def _extract_json(text: str):
+    text = text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?", "", text).rstrip("`").strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", text, re.S)
+        if m:
+            return json.loads(m.group(0))
+        raise
+
+
+# --------------------------------------------------------------------------- #
+class Compiler:
+    def __init__(self, cache_path: str | None = None):
+        self.providers = load_providers()
+        self.cache_path = Path(cache_path or os.getenv("COMPILE_CACHE", "compile_cache.json"))
+        self.cache: dict[str, dict] = {}
+        self.inflight: dict[str, asyncio.Future] = {}
+        self.client: httpx.AsyncClient | None = None
+        self._rr = 0
+        self._load_cache()
+        log.info("compiler: providers=%s cached=%d", [p.name for p in self.providers], len(self.cache))
+
+    # ---- cache ---------------------------------------------------------- #
+    @staticmethod
+    def key(text: str) -> str:
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def _load_cache(self):
+        for p in (Path(__file__).with_name("seed_cache.json"), self.cache_path):
+            try:
+                if p.exists():
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    for k, v in data.items():
+                        try:
+                            self.cache[k] = norm_rule(v["rule"])
+                        except Exception:
+                            pass
+            except Exception:
+                log.exception("could not read cache %s", p)
+
+    def _save_cache(self, texts: dict[str, str]):
+        try:
+            existing = {}
+            if self.cache_path.exists():
+                existing = json.loads(self.cache_path.read_text(encoding="utf-8"))
+            for k, text in texts.items():
+                if k in self.cache:
+                    existing[k] = {"text": text, "rule": self.cache[k]}
+            tmp = self.cache_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(existing, ensure_ascii=False, indent=1), encoding="utf-8")
+            tmp.replace(self.cache_path)
+        except Exception:
+            log.exception("could not write cache")
+
+    # ---- public API ----------------------------------------------------- #
+    def compile_ruleset(self, raw: dict) -> asyncio.Task:
+        """Start compiling; the task resolves to {rule_id: compiled} (maybe partial) or None."""
+        return asyncio.get_running_loop().create_task(self._compile_ruleset(raw))
+
+    async def _compile_ruleset(self, raw: dict):
+        rules = [r for r in (raw.get("rules") or []) if isinstance(r, dict) and isinstance(r.get("text"), str)]
+        # only enabled rules matter for answers; compile them first
+        rules.sort(key=lambda r: (r.get("enabled") is not True,))
+        result: dict[str, dict] = {}
+        todo: list[dict] = []
+        waits: list[tuple[str, asyncio.Future]] = []
+        for r in rules:
+            k = self.key(r["text"])
+            if k in self.cache:
+                result[r["id"]] = self.cache[k]
+            elif k in self.inflight:
+                waits.append((r["id"], self.inflight[k]))
+            else:
+                todo.append(r)
+        mine: dict[str, asyncio.Future] = {}
+        loop = asyncio.get_running_loop()
+        for r in todo:
+            k = self.key(r["text"])
+            if k not in self.inflight:
+                f = loop.create_future()
+                self.inflight[k] = f
+                mine[k] = f
+        try:
+            if todo:
+                chunks = [todo[i:i + CHUNK] for i in range(0, len(todo), CHUNK)]
+                outs = await asyncio.gather(*(self._compile_chunk(c) for c in chunks), return_exceptions=True)
+                newly = {}
+                for chunk, out in zip(chunks, outs):
+                    if isinstance(out, Exception):
+                        log.error("chunk failed: %r", out)
+                        continue
+                    for r in chunk:
+                        comp = out.get(r["id"])
+                        if comp is not None:
+                            k = self.key(r["text"])
+                            self.cache[k] = comp
+                            newly[k] = r["text"]
+                            result[r["id"]] = comp
+                if newly:
+                    self._save_cache(newly)
+        finally:
+            for r in todo:
+                k = self.key(r["text"])
+                f = mine.pop(k, None)
+                if f is not None:
+                    self.inflight.pop(k, None)
+                    if not f.done():
+                        f.set_result(self.cache.get(k))
+        for rid, f in waits:
+            try:
+                comp = await f
+            except Exception:
+                comp = None
+            if comp is not None:
+                result[rid] = comp
+        if rules and not result:
+            return None
+        return result
+
+    # ---- LLM ------------------------------------------------------------ #
+    async def _compile_chunk(self, chunk: list[dict]) -> dict[str, dict]:
+        payload = [{"id": r["id"], "text": r["text"]} for r in chunk]
+        user = ("Compile each of these rules. Return {\"rules\": [...]} with one compiled rule per id.\n"
+                + json.dumps(payload, ensure_ascii=False, indent=1))
+        messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}]
+        deadline = time.monotonic() + OVERALL_S
+        result: dict[str, dict] = {}
+        last_err = None
+        attempt = 0
+        while time.monotonic() < deadline and len(result) < len(chunk):
+            attempt += 1
+            try:
+                text = await self._call_llm(messages, deadline)
+            except Exception as e:  # all providers failed this round
+                last_err = e
+                await asyncio.sleep(min(2.0 * attempt, 6.0))
+                continue
+            errors = []
+            try:
+                data = _extract_json(text)
+                items = data.get("rules") if isinstance(data, dict) else data
+                if isinstance(data, dict) and items is None and "when" in data and len(chunk) == 1:
+                    items = [dict(data, id=chunk[0]["id"])]
+                if not isinstance(items, list):
+                    raise BadRule("top-level 'rules' array missing")
+                by_id = {str(it.get("id")): it for it in items if isinstance(it, dict)}
+                for r in chunk:
+                    if r["id"] in result:
+                        continue
+                    it = by_id.get(r["id"])
+                    if it is None and len(chunk) == 1 and len(items) == 1:
+                        it = items[0]
+                    if it is None:
+                        errors.append(f"rule {r['id']}: missing from output")
+                        continue
+                    try:
+                        result[r["id"]] = norm_rule(it)
+                    except BadRule as e:
+                        errors.append(f"rule {r['id']}: {e}")
+            except Exception as e:
+                errors.append(f"output is not valid JSON: {e}")
+            if errors and len(result) < len(chunk):
+                last_err = "; ".join(errors)
+                log.warning("compile attempt %d invalid: %s", attempt, last_err)
+                messages = messages[:2] + [
+                    {"role": "assistant", "content": text[:6000]},
+                    {"role": "user", "content": "That output was invalid: " + last_err
+                     + ". Return the corrected complete JSON object for ALL the rules."},
+                ]
+        if len(result) < len(chunk):
+            log.error("compile incomplete (%d/%d): %s", len(result), len(chunk), last_err)
+        return result
+
+    async def _call_llm(self, messages: list, deadline: float) -> str:
+        if not self.providers:
+            raise RuntimeError("no LLM provider configured")
+        if self.client is None:
+            self.client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=5.0))
+        n = len(self.providers)
+        order = [self.providers[(self._rr + i) % n] for i in range(n)]
+        # Primary first: only rotate when the primary is cooling down.
+        order.sort(key=lambda p: not p.available())
+        errs = []
+        for p in order:
+            if not p.available() and len(order) > 1:
+                errs.append(f"{p.name}: cooling down")
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.5:
+                break
+            try:
+                async with p.sem:
+                    return await self._post(p, messages, remaining)
+            except Exception as e:
+                errs.append(f"{p.name}: {e!r}"[:300])
+        raise RuntimeError("all providers failed: " + " | ".join(errs))
+
+    async def _post(self, p: Provider, messages: list, remaining: float) -> str:
+        body = {
+            "model": p.model,
+            "messages": messages,
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+        }
+        if "gpt-oss" in p.model:
+            body["reasoning_effort"] = os.getenv("REASONING_EFFORT", "medium")
+            body["seed"] = 7
+        t0 = time.monotonic()
+        r = await self.client.post(
+            f"{p.base}/chat/completions", json=body,
+            headers={"Authorization": f"Bearer {p.key}", "Content-Type": "application/json"},
+            timeout=httpx.Timeout(min(30.0, max(1.0, remaining)), connect=5.0),
+        )
+        if r.status_code == 429 or r.status_code >= 500:
+            ra = r.headers.get("retry-after")
+            try:
+                wait = float(ra) if ra else 5.0
+            except ValueError:
+                wait = 5.0
+            p.cooldown_until = time.monotonic() + min(wait, 30.0)
+            raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
+        if r.status_code >= 400:
+            raise RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
+        data = r.json()
+        content = data["choices"][0]["message"].get("content") or ""
+        log.info("llm %s %.2fs usage=%s", p.name, time.monotonic() - t0, data.get("usage"))
+        return content
