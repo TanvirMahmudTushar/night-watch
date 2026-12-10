@@ -52,7 +52,9 @@ class RulesetHandle:
         self.prev = prev
         rules = self.raw.get("rules") or []
         self.metas = [r for r in rules if isinstance(r, dict) and "id" in r]
+        self.compiler = compiler
         self.task = compiler.compile_ruleset(self.raw)
+        self.started = time.monotonic()
         self._rules: list[Rule] | None = None
 
     @property
@@ -60,9 +62,20 @@ class RulesetHandle:
         d = self.raw.get("default")
         return d if isinstance(d, dict) and d.get("decision") else DEFAULT_DEFAULT
 
+    def _retry_if_incomplete(self):
+        """A finished compile that missed enabled rules is relaunched (cached rules are free)."""
+        if not self.task.done() or time.monotonic() - self.started < 3.0:
+            return
+        res = None if self.task.cancelled() or self.task.exception() else self.task.result()
+        if any(m.get("enabled") is True and (res is None or m["id"] not in res) for m in self.metas):
+            log.warning("recompiling incomplete ruleset %s", self.raw.get("version"))
+            self.task = self.compiler.compile_ruleset(self.raw)
+            self.started = time.monotonic()
+
     async def wait(self, deadline: float):
         if self._rules is not None:
             return self._rules
+        self._retry_if_incomplete()
         try:
             res = await asyncio.wait_for(asyncio.shield(self.task), max(0.05, deadline - time.monotonic()))
         except asyncio.TimeoutError:
@@ -81,7 +94,8 @@ class RulesetHandle:
                 except Exception:
                     log.exception("bad compiled rule %s", m.get("id"))
         rules.sort(key=lambda r: (r.priority, r.id))
-        self._rules = rules
+        if all(m.get("enabled") is not True or m["id"] in res for m in self.metas):
+            self._rules = rules  # complete: freeze it; partial results are recomputed later
         return rules
 
 

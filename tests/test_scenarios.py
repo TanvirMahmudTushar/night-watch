@@ -243,3 +243,33 @@ def test_operators_strict_types():
     assert leaf(7000, "eq", "7000") is False
     assert leaf(5, "gte", 5) and not leaf(5, "gt", 5)
     assert leaf(None, "is_missing", None) and not leaf(0, "is_missing", None)
+
+
+class FlakyCompiler(FakeCompiler):
+    """First compile returns nothing (rate limited), later ones succeed."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def compile_ruleset(self, raw):
+        self.calls += 1
+        if self.calls == 1:
+            async def fail():
+                return None
+            return asyncio.get_running_loop().create_task(fail())
+        return super().compile_ruleset(raw)
+
+
+def test_recompile_after_failure(monkeypatch):
+    async def go():
+        import app.engine as eng_mod
+        n = Night(rules=[rule("H", 1, {"fact": "event.amount", "op": "gt", "value": 0}, "HOLD", "MULE_ACTIVITY")])
+        n.eng = Engine(FlakyCompiler())
+        await n.start()
+        s, b = await n.send(transfer(n, 2, 5, 100))
+        assert b["decision"] == "APPROVE" and b["matched_rules"] == []   # rules unavailable: default
+        sess = n.eng.sessions["S-T"]
+        sess.handle.started -= 10                                           # pretend time passed
+        s, b = await n.send(transfer(n, 3, 6, 100))
+        assert b["decision"] == "HOLD" and b["matched_rules"] == ["H"]      # recovered
+    run(go())
