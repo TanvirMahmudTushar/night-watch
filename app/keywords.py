@@ -155,6 +155,8 @@ ALIASES = {
     "f.card_txn_5m": "f.card_cnt_5m", "f.card_txn_10m": "f.card_count_10m",
     "f.card_txn_30m": "f.card_30m", "f.card_5m": "f.card_cnt_5m",
     "f.card_10m": "f.card_count_10m", "f.card_15m": "f.card_txn_15m",
+    # one customer owns exactly one account: customer- and account-keyed cash-out counts coincide
+    "f.cash_count_10m": "f.cashouts_10m", "f.cashouts_60m": "f.cash_count_60m",
     "event.counterparty.confirmed_fraud": "counterparty.confirmed_fraud",
     "event.counterparty.is_new": "counterparty.is_new",
     "event.account.balance": "account.balance",

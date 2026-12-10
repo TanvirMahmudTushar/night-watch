@@ -71,7 +71,9 @@ def canon(x):
 
 
 async def main():
-    os.environ["COMPILE_CACHE"] = os.devnull
+    global CASES
+    if len(sys.argv) > 2:
+        CASES = CASES[int(sys.argv[1]):int(sys.argv[2])]
     c = Compiler(cache_path=str(Path(os.getenv("TEMP", "/tmp")) / "nw_eval_cache.json"))
     c.cache.clear()
     raw = {"rules": [{"id": cid, "priority": i, "enabled": True, "text": text} for i, (cid, text, *_) in enumerate(CASES)]}

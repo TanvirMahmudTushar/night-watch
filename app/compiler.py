@@ -34,6 +34,7 @@ PROVIDERS_DEF = [
     ("GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash"),
     ("OPENAI_API_KEY", "https://api.openai.com/v1", "gpt-4.1"),
 ]
+DEFAULT_MODELS = {"GROQ": "openai/gpt-oss-120b,qwen/qwen3.8-27b,openai/gpt-oss-20b"}
 CHUNK = 6            # rules per LLM request
 OVERALL_S = 45.0     # keep trying this long in the background
 
@@ -56,8 +57,10 @@ def load_providers() -> list[Provider]:
         key = os.getenv(env)
         if key:
             prefix = env.replace("_API_KEY", "")
-            out.append(Provider(prefix.lower(), os.getenv(prefix + "_BASE_URL", base), key,
-                                os.getenv(prefix + "_MODEL", model)))
+            # <PREFIX>_MODELS: comma list; each model has its own rate-limit bucket
+            models = os.getenv(prefix + "_MODELS") or os.getenv(prefix + "_MODEL") or DEFAULT_MODELS.get(prefix, model)
+            for m in [x.strip() for x in models.split(",") if x.strip()]:
+                out.append(Provider(f"{prefix.lower()}:{m}", os.getenv(prefix + "_BASE_URL", base), key, m))
     return out
 
 
@@ -344,8 +347,11 @@ class Compiler:
         )
         if r.status_code == 429 or r.status_code >= 500:
             ra = r.headers.get("retry-after")
+            m = re.search(r"try again in (?:(\d+)m)?([\d.]+)s", r.text)
             try:
                 wait = float(ra) if ra else 5.0
+                if m:
+                    wait = int(m.group(1) or 0) * 60 + float(m.group(2))
             except ValueError:
                 wait = 5.0
             p.cooldown_until = time.monotonic() + min(wait, 30.0)
