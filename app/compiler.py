@@ -37,7 +37,7 @@ PROVIDERS_DEF = [
 DEFAULT_MODELS = {"GROQ": "openai/gpt-oss-120b,openai/gpt-oss-20b",
                   "GEMINI": "gemini-3.5-flash,gemini-3.5-flash-lite"}
 LINT_ATTEMPTS = 2     # attempts on which a lint finding triggers a retry
-HEDGE_S = float(os.getenv("HEDGE_S", "2.5"))  # start a parallel request on the next provider after this
+HEDGE_S = float(os.getenv("HEDGE_S", "4.0"))  # start a parallel request on the next provider after this
 CHUNK = 10           # rules per LLM request
 OVERALL_S = 45.0     # keep trying this long in the background
 
