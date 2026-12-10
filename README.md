@@ -42,8 +42,8 @@ POST /decide ─► validate (400 codes) ─► Engine ─► Session (per sessi
 
 ### Interpretation notes
 * Several matched rules: the final decision is the most severe matched decision (DECLINE > HOLD > APPROVE).
-  `reason_codes` are the matched rules' reasons in evaluation order, without duplicates and without `NONE`
-  when a real reason is present.
+  `reason_codes` are the reasons of the matched rules whose decision is the winning one (organisers'
+  clarification), in evaluation order, without duplicates and without `NONE` when a real reason is present.
 * Gap handling waits `gap_timeout_ms` + 1.5 s before giving up, then gives up every missing seq below the first
   buffered event at once. A late copy of a dropped event arrives at least 4 s after its slot was given up, so it
   still gets `STALE_SEQ`, while events that the network merely delayed are no longer lost.
