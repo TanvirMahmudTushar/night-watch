@@ -56,7 +56,7 @@ POST /decide ─► validate (400 codes) ─► Engine ─► Session (per sessi
 ```bash
 python -m venv .venv && . .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-echo "GROQ_API_KEY=..." > .env                        # and/or CEREBRAS_API_KEY, OPENROUTER_API_KEY, ...
+echo "CEREBRAS_API_KEY=..." > .env                    # and/or GROQ_API_KEY, GEMINI_API_KEY, ...
 uvicorn app.main:app --port 8000
 python tests/replay.py tests/night0.json              # replays Night 0 the way the grader does
 python -m pytest -q tests                            # scenario tests (no LLM needed)
@@ -72,6 +72,24 @@ model is a separate provider with its own rate-limit bucket, default for Groq:
 `python tests/compile_eval.py` compiles 18 hand-written rule texts covering every convention (nested groups,
 `not`, empty lists, strict types such as "the number 1", undefined facts, quoted Bangla text, enum words) and
 compares them exactly with the expected rules. `gpt-oss-120b` at `low` reasoning effort scores 18/18, about 1–2 s per ruleset.
+
+### Judge simulator
+`python tests/judge.py <BASE_URL> [NIGHTS] [SEED]` grades a running service the way the hidden grader does.
+Each night uses the 18 unseen rule texts above with random priorities, disabled rules and a mid-night
+`RULES_UPDATE`, so the server has to compile them itself. Expected answers come from an in-process oracle
+that runs the same engine on the hand-written gold rules, in seq order, with dropped events skipped.
+Delivery is messy on purpose: `SESSION_START` alone, out-of-order waves (stagger up to 100 ms), duplicates,
+dropped events whose late copies arrive 7 s later (`409 STALE_SEQ`), broken variants sent before the real
+event (`400`), payload mismatches (`409`), and many nights at once. Every graded field is compared: status,
+decision, reason codes, matched rules, actions, balance and each facts value.
+Set `JUDGE_SALT="<sentence>"` to append a harmless sentence to every rule text and force a cold compile.
+Against the live Korea Central URL: 672/672 checks over 14 concurrent nights, p99 latency 3.5 s.
+
+Lessons from these runs:
+* Cerebras allows 5 requests and 30K tokens per minute on this key, and one compile costs about 5–7K tokens.
+  So a whole ruleset goes in a single request (`CHUNK`, default 40), and a 429 is retried after 1.5 s.
+* A deploy or app-setting change makes Azure recycle the container (sometimes twice, a few minutes apart),
+  and in-memory sessions are lost. Never redeploy while a night is running.
 
 ## Deploy (Azure App Service, Linux, Python 3.12, single instance)
 
