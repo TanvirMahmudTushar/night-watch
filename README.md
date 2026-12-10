@@ -1,0 +1,82 @@
+# Night Watch — real-time fraud rule engine (BYTE CITY AI Hackathon, Mission 01)
+
+One HTTP service that streams a bank's night through a live, spoken-English fraud ruleset:
+it puts every event back in order, keeps an exact ledger (balances, holds, freezes, analyst verdicts),
+turns each English rule into an exact rule with an LLM, evaluates it deterministically and answers
+every `/decide` synchronously.
+
+| Endpoint | Behaviour |
+|---|---|
+| `GET /health` | `{"status":"ok"}` |
+| `POST /decide` | one event in, one decision out (Problem Statement §7–§8) |
+
+## Architecture
+
+```
+POST /decide ─► validate (400 codes) ─► Engine ─► Session (per session_id)
+                                                   ├─ sequencer: buffer by seq, gap timer, duplicates,
+                                                   │  STALE_SEQ / PAYLOAD_MISMATCH, one drain loop
+                                                   ├─ pipeline: credit → frozen → funds → rules →
+                                                   │  hold capacity → freeze → apply & store
+                                                   ├─ FactContext: 8 built-ins + 47 history features
+                                                   └─ RulesetHandle ─► Compiler (LLM, cached)
+```
+
+* **Only translation uses AI.** Everything that is graded for exactness is plain deterministic code:
+  ordering, idempotency, ledger, holds, capacity, verdicts, features, operators, missing-value semantics.
+  The LLM's single job is English → rule JSON, and its output is validated against the keyword table
+  before it is used.
+* **No LLM latency on the hot path.** The answer to `SESSION_START` / `RULES_UPDATE` is always
+  the plain `ACK`, so the service acknowledges at once and compiles in the background. The first money
+  event that needs the rules awaits the compilation (bounded to its own 8 s budget). Identical rule texts
+  share one in-flight compilation and are cached by text (memory + JSON file), so a text is compiled
+  once and always means the same thing afterwards.
+* **Provider chain.** Any OpenAI-compatible endpoint. Keys present in the environment are used in
+  order (Cerebras / Groq / OpenRouter / Gemini / OpenAI). A 429 or 5xx puts that provider in cooldown
+  and the next one is tried. Invalid model output is retried with the validation error fed back.
+* **Ordering.** Events are processed strictly in `seq` order per session. A later event waits while
+  `next_seq` is missing. If it is still missing `gap_timeout_ms` after the gap was first seen, that seq is
+  given up (its late copy gets `409 STALE_SEQ`). Duplicates replay the stored answer byte for byte, and a
+  duplicate of an event that is still buffered waits for the same answer. Sessions run concurrently on
+  one asyncio loop, so no locks are needed and no races are possible.
+
+### Interpretation notes
+* Several matched rules: the final decision is the most severe matched decision (DECLINE > HOLD > APPROVE).
+  `reason_codes` are the matched rules' reasons in evaluation order, without duplicates and without `NONE`
+  when a real reason is present.
+* Payload identity for duplicates ignores `received_at` (a network stamp). Every other field must match.
+* `facts` holds every feature and built-in fact read by any enabled, compiled rule of the live ruleset
+  (`event.*` fields and undefined names are left out).
+
+## Run locally
+
+```bash
+python -m venv .venv && . .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+echo "GROQ_API_KEY=..." > .env                        # and/or CEREBRAS_API_KEY, OPENROUTER_API_KEY, ...
+uvicorn app.main:app --port 8000
+python tests/replay.py tests/night0.json              # replays Night 0 the way the grader does
+python -m pytest -q tests                            # scenario tests (no LLM needed)
+```
+
+Environment variables: `GROQ_API_KEY`, `CEREBRAS_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`,
+`OPENAI_API_KEY` (any subset), `LLM_ORDER` (e.g. `cerebras,groq`), `<PROVIDER>_MODEL`, `REASONING_EFFORT`
+(default `medium`), `COMPILE_CACHE` (path of the cache file).
+
+## Deploy (Azure App Service, Linux, Python 3.12, single instance)
+
+```bash
+az webapp up --name <app> --resource-group <rg> --runtime "PYTHON:3.12" --sku B1
+az webapp config set -g <rg> -n <app> --always-on true \
+  --startup-file "python -m uvicorn app.main:app --host 0.0.0.0 --port 8000"
+az webapp config appsettings set -g <rg> -n <app> --settings GROQ_API_KEY=... SCM_DO_BUILD_DURING_DEPLOYMENT=true
+```
+State is in memory, so run exactly **one** instance with one worker.
+
+## Tech stack
+Python 3.12 · FastAPI + Uvicorn (asyncio) · httpx · Azure App Service (B1, Always On).
+
+## AI disclosure
+* **Runtime model:** `openai/gpt-oss-120b`, served by Groq (Cerebras / other OpenAI-compatible providers as
+  optional fallbacks). It is used only to translate rule texts into rule JSON.
+* **Coding assistant:** Claude Code (Anthropic) helped write and test this code.
