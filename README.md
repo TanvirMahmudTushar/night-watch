@@ -60,8 +60,14 @@ python -m pytest -q tests                            # scenario tests (no LLM ne
 ```
 
 Environment variables: `GROQ_API_KEY`, `CEREBRAS_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`,
-`OPENAI_API_KEY` (any subset), `LLM_ORDER` (e.g. `cerebras,groq`), `<PROVIDER>_MODEL`, `REASONING_EFFORT`
-(default `medium`), `COMPILE_CACHE` (path of the cache file).
+`OPENAI_API_KEY` (any subset), `LLM_ORDER` (e.g. `cerebras,groq`), `<PROVIDER>_MODELS` (comma list; every
+model is a separate provider with its own rate-limit bucket, default for Groq:
+`openai/gpt-oss-120b,openai/gpt-oss-20b`), `REASONING_EFFORT` (default `low`), `COMPILE_CACHE` (cache file path).
+
+### Compile accuracy
+`python tests/compile_eval.py` compiles 18 hand-written rule texts covering every convention (nested groups,
+`not`, empty lists, strict types such as "the number 1", undefined facts, quoted Bangla text, enum words) and
+compares them exactly with the expected rules. `gpt-oss-120b` at `low` reasoning effort scores 18/18, about 1–2 s per ruleset.
 
 ## Deploy (Azure App Service, Linux, Python 3.12, single instance)
 
