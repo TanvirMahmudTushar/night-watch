@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 
-from .keywords import BUILTINS, FEATURES, MONEY_OUT, Feature
+from .keywords import BUILTINS, EVENT_FIELDS, FEATURES, MONEY_OUT, Feature
 
 DHAKA = timezone(timedelta(hours=6))
 _MISSING = object()
@@ -74,7 +74,8 @@ class FactContext:
     # ------------------------------------------------------------------ #
     def _compute(self, name: str):
         if name.startswith("event."):
-            return get_path(self.e, name[6:])
+            # only fields the keyword table defines; anything else counts as missing (§1.4)
+            return get_path(self.e, name[6:]) if name in EVENT_FIELDS else None
         if name in BUILTINS:
             return self._builtin(name)
         spec = FEATURES.get(name)
