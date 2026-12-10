@@ -33,6 +33,24 @@ logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("nightwatch")
 
+
+class _Ring(logging.Handler):
+    """Last log records in memory, readable at GET /debug/log (no secrets are logged)."""
+
+    def __init__(self, size=200):
+        super().__init__(logging.INFO)
+        from collections import deque
+        self.buf = deque(maxlen=size)
+
+    def emit(self, record):
+        if record.levelno >= logging.WARNING or record.name == "nightwatch.compiler":
+            self.buf.append(f"{self.format(record)}"[:600])
+
+
+ring = _Ring()
+ring.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+logging.getLogger("nightwatch").addHandler(ring)
+
 compiler = Compiler()
 engine = Engine(compiler)
 
@@ -71,6 +89,11 @@ async def root():
     return {"service": "night-watch", "status": "ok",
             "sessions": len(engine.sessions), "compiled_rules_cached": len(compiler.cache),
             "providers": [p.name for p in compiler.providers]}
+
+
+@app.get("/debug/log")
+async def debug_log():
+    return {"records": list(ring.buf)[-100:]}
 
 
 @app.post("/decide")
