@@ -60,9 +60,10 @@ python -m pytest -q tests                            # scenario tests (no LLM ne
 ```
 
 Environment variables: `GROQ_API_KEY`, `CEREBRAS_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`,
-`OPENAI_API_KEY` (any subset), `LLM_ORDER` (e.g. `cerebras,groq`), `<PROVIDER>_MODELS` (comma list; every
+`OPENAI_API_KEY` (any subset; `<PROVIDER>_API_KEYS` takes a comma list of the team's own keys, and load is
+spread round-robin over keys serving the same model), `LLM_ORDER` (e.g. `cerebras,groq`), `<PROVIDER>_MODELS` (comma list; every
 model is a separate provider with its own rate-limit bucket, default for Groq:
-`openai/gpt-oss-120b,openai/gpt-oss-20b`), `REASONING_EFFORT` (default `low`), `COMPILE_CACHE` (cache file path).
+`openai/gpt-oss-120b,openai/gpt-oss-20b`, for Gemini `gemini-3.5-flash,gemini-3.5-flash-lite`), `REASONING_EFFORT` (default `low`), `COMPILE_CACHE` (cache file path).
 
 ### Compile accuracy
 `python tests/compile_eval.py` compiles 18 hand-written rule texts covering every convention (nested groups,
@@ -83,6 +84,6 @@ State is in memory, so run exactly **one** instance with one worker.
 Python 3.12 · FastAPI + Uvicorn (asyncio) · httpx · Azure App Service (B1, Always On).
 
 ## AI disclosure
-* **Runtime model:** `openai/gpt-oss-120b`, served by Groq (Cerebras / other OpenAI-compatible providers as
-  optional fallbacks). It is used only to translate rule texts into rule JSON.
+* **Runtime models:** `openai/gpt-oss-120b` (primary) and `gpt-oss-20b` served by Groq, with Google
+  `gemini-3.5-flash` / `gemini-3.5-flash-lite` as fallbacks. It is used only to translate rule texts into rule JSON.
 * **Coding assistant:** Claude Code (Anthropic) helped write and test this code.
