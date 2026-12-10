@@ -300,3 +300,17 @@ def test_consecutive_drops_single_wait():
         for late in (2, 3):
             assert (await n.send(transfer(n, late, 5, 100))) == (409, {"error": "STALE_SEQ"})
     run(go())
+
+
+def test_reasons_only_from_winning_decision():
+    async def go():
+        always = {"all": []}
+        n = Night(rules=[rule("A", 1, always, "HOLD", "SOCIAL_ENGINEERING_SCAM"),
+                         rule("B", 2, always, "DECLINE", "MULE_ACTIVITY"),
+                         rule("C", 3, always, "APPROVE", "NONE"),
+                         rule("D", 4, always, "DECLINE", "CARD_TESTING")])
+        await n.start()
+        s, b = await n.send(transfer(n, 2, 1, 100))
+        assert b["decision"] == "DECLINE" and b["matched_rules"] == ["A", "B", "C", "D"]
+        assert b["reason_codes"] == ["MULE_ACTIVITY", "CARD_TESTING"]
+    run(go())

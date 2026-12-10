@@ -320,8 +320,8 @@ class Session:
         if matched:
             decision = max((r.decision for r in matched), key=lambda d: SEVERITY.get(d, 0))
             reasons = []
-            for r in matched:
-                if r.reason not in reasons:
+            for r in matched:  # only rules whose decision won contribute reasons (organiser clarification)
+                if r.decision == decision and r.reason not in reasons:
                     reasons.append(r.reason)
             if len(reasons) > 1 and "NONE" in reasons:
                 reasons.remove("NONE")
