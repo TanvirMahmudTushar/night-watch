@@ -267,7 +267,8 @@ class Compiler:
                 text = await self._call_llm(messages, deadline)
             except Exception as e:  # all providers failed this round
                 last_err = e
-                await asyncio.sleep(min(2.0 * attempt, 6.0))
+                soonest = min((p.cooldown_until for p in self.providers), default=0.0) - time.monotonic()
+                await asyncio.sleep(min(max(soonest, 0.5), 10.0))
                 continue
             errors = []
             try:
