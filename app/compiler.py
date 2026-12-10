@@ -274,6 +274,27 @@ class Compiler:
             except Exception as e:
                 log.warning("could not write cache %s: %r", path, e)
 
+    async def warmup(self):
+        """Open DNS/TLS connections to every provider up front (GET /models costs no tokens)."""
+        if self.client is None:
+            self.client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=5.0),
+                                            limits=httpx.Limits(max_connections=64))
+        seen = {}
+        for p in self.providers:
+            seen.setdefault((p.base, p.key), p)
+
+        async def one(p):
+            try:
+                t0 = time.monotonic()
+                r = await self.client.get(f"{p.base}/models", headers={"Authorization": f"Bearer {p.key}"}, timeout=10)
+                log.info("warmup %s: HTTP %s in %.2fs", p.name, r.status_code, time.monotonic() - t0)
+                if r.status_code in (401, 403):
+                    p.cooldown_until = time.monotonic() + 600.0
+                    log.warning("provider %s rejected (HTTP %s): check key / region", p.name, r.status_code)
+            except Exception as e:
+                log.warning("warmup %s failed: %r", p.name, e)
+        await asyncio.gather(*(one(p) for p in seen.values()))
+
     # ---- public API ----------------------------------------------------- #
     def compile_ruleset(self, raw: dict) -> asyncio.Task:
         """Start compiling; the task resolves to {rule_id: compiled} (maybe partial) or None."""

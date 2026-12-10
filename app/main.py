@@ -67,6 +67,7 @@ async def _gc_loop():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     task = asyncio.create_task(_gc_loop())
+    asyncio.create_task(compiler.warmup())
     yield
     task.cancel()
 
