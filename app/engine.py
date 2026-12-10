@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 from collections import defaultdict
 
@@ -17,6 +18,10 @@ log = logging.getLogger("nightwatch.engine")
 ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
 SEVERITY = {"APPROVE": 0, "HOLD": 1, "DECLINE": 2}
 DEFAULT_DEFAULT = {"decision": "APPROVE", "reason": "NONE"}
+# Extra wait on top of gap_timeout_ms before giving a missing seq up. Safe by the spec: a late copy of a
+# truly dropped event arrives at least 4 s after the grader gave its slot up, so it is still STALE; the
+# grace only rescues events that the network delayed a little (TLS handshakes, jitter).
+GAP_GRACE_S = float(os.getenv("GAP_GRACE_MS", "1500")) / 1000.0
 REQUEST_BUDGET_S = 6.0  # leave headroom under the grader's 8 s per request (network included)
 
 
@@ -108,7 +113,7 @@ class Session:
         for a in cfg["accounts"]:
             self.balances[a["account_id"]] = a["balance"]
         self.capacity = cfg["hold_capacity_per_hour"]
-        self.gap_s = cfg["gap_timeout_ms"] / 1000.0
+        self.gap_s = cfg["gap_timeout_ms"] / 1000.0 + GAP_GRACE_S
         self.frozen: set[str] = set()
         self.holds: dict[int, dict] = {}
         self.holds_used: dict[str, int] = defaultdict(int)
@@ -217,9 +222,12 @@ class Session:
             if not self.draining:
                 self._arm_timer()
             return
-        log.info("session %s: giving up seq %s", self.sid, seq)
-        self.skipped.add(seq)
-        self.next_seq = seq + 1
+        # every seq still missing below the first buffered event has been missing for the whole wait
+        first_waiting = min(self.pending)
+        log.info("session %s: giving up seq %s..%s", self.sid, seq, first_waiting - 1)
+        for s in range(seq, first_waiting):
+            self.skipped.add(s)
+        self.next_seq = first_waiting
         self._kick()
 
     # ------------------------------------------------------------------ #

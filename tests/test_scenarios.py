@@ -285,3 +285,18 @@ def test_undefined_event_fields_are_missing():
     assert ctx.get("event.amount") == 5
     assert ctx.get("event.received_at") is None and ctx.get("event.seq") is None
     assert ctx.get("event.customer") is None and ctx.get("event.customer.id") == "C"
+
+
+def test_consecutive_drops_single_wait():
+    async def go():
+        from app.engine import GAP_GRACE_S
+        n = Night(gap_ms=200)
+        await n.start()
+        t0 = time.monotonic()
+        s, b = await n.send(transfer(n, 4, 7, 100))          # seq 2 and 3 both lost
+        dt = time.monotonic() - t0
+        assert b["balance_after"] == 9900
+        assert dt < 0.2 + GAP_GRACE_S + 0.3, dt              # one wait, not one per missing seq
+        for late in (2, 3):
+            assert (await n.send(transfer(n, late, 5, 100))) == (409, {"error": "STALE_SEQ"})
+    run(go())
