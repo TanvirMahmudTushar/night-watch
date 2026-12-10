@@ -36,6 +36,8 @@ PROVIDERS_DEF = [
 ]
 DEFAULT_MODELS = {"GROQ": "openai/gpt-oss-120b,openai/gpt-oss-20b",
                   "GEMINI": "gemini-3.5-flash,gemini-3.5-flash-lite"}
+LINT_ATTEMPTS = 2     # attempts on which a lint finding triggers a retry
+HEDGE_S = float(os.getenv("HEDGE_S", "2.5"))  # start a parallel request on the next provider after this
 CHUNK = 10           # rules per LLM request
 OVERALL_S = 45.0     # keep trying this long in the background
 
@@ -147,6 +149,52 @@ def _extract_json(text: str):
         if m:
             return json.loads(m.group(0))
         raise
+
+
+# --------------------------------------------------------------------------- #
+# lint: every number and quoted text of the English must survive translation
+# --------------------------------------------------------------------------- #
+_QUOTE_RE = re.compile(r'"([^"]*)"|\u201c([^\u201d]*)\u201d')
+_NUM_RE = re.compile(r"(?<![\w.-])-?\d+(?!\w)")
+# numbers that are part of a keyword's own definition (said in the text, not a value)
+_IMPLIED = {"f.small_card_10m": {100}, "f.dev_big_60m": {10000}, "txn.amount_pct_of_monthly_avg": {100}}
+
+
+def _walk(cond, facts: list, values: list):
+    if not isinstance(cond, dict):
+        return
+    for k in ("all", "any"):
+        if k in cond:
+            for c in cond[k]:
+                _walk(c, facts, values)
+            return
+    if "not" in cond:
+        _walk(cond["not"], facts, values)
+        return
+    facts.append(cond.get("fact", ""))
+    v = cond.get("value")
+    values.extend(v if isinstance(v, list) else [v])
+
+
+def lint(text: str, rule: dict) -> list[str]:
+    facts, values = [], []
+    _walk(rule["when"], facts, values)
+    strs = [v for v in values if isinstance(v, str)]
+    nums = {v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)}
+    in_names = {int(x) for f in facts for x in re.findall(r"\d+", f)}
+    implied = set().union(*(_IMPLIED.get(f, set()) for f in facts)) if facts else set()
+    issues = []
+    quoted = [a or b for a, b in _QUOTE_RE.findall(text)]
+    for q in quoted:
+        if q not in strs:
+            issues.append(f'the quoted text "{q}" must appear exactly (same case, spacing, script) as a string value')
+    bare = _QUOTE_RE.sub(" ", text)
+    for n in {int(x) for x in _NUM_RE.findall(bare)}:
+        if n in nums or n in in_names or n in implied or any(str(n) in sv for sv in strs):
+            continue
+        issues.append(f"the number {n} in the text is not used by any condition (as a value, or as the window "
+                      f"of the keyword / undefined fact it belongs to)")
+    return issues
 
 
 # --------------------------------------------------------------------------- #
@@ -268,6 +316,7 @@ class Compiler:
         result: dict[str, dict] = {}
         last_err = None
         attempt = 0
+        pending_lint: dict[str, dict] = {}  # best answer so far for rules that failed lint
         while time.monotonic() < deadline and len(result) < len(chunk):
             attempt += 1
             try:
@@ -296,9 +345,16 @@ class Compiler:
                         errors.append(f"rule {r['id']}: missing from output")
                         continue
                     try:
-                        result[r["id"]] = norm_rule(it)
+                        comp = norm_rule(it)
                     except BadRule as e:
                         errors.append(f"rule {r['id']}: {e}")
+                        continue
+                    issues = lint(r["text"], comp) if attempt <= LINT_ATTEMPTS else []
+                    if issues:
+                        errors.append(f"rule {r['id']}: " + "; ".join(issues))
+                        pending_lint[r["id"]] = comp
+                    else:
+                        result[r["id"]] = comp
             except Exception as e:
                 errors.append(f"output is not valid JSON: {e}")
             if errors and len(result) < len(chunk):
@@ -309,6 +365,8 @@ class Compiler:
                     {"role": "user", "content": "That output was invalid: " + last_err
                      + ". Return the corrected complete JSON object for ALL the rules."},
                 ]
+        for rid, comp in pending_lint.items():  # lint is advisory: never lose a valid rule over it
+            result.setdefault(rid, comp)
         if len(result) < len(chunk):
             log.error("compile incomplete (%d/%d): %s", len(result), len(chunk), last_err)
         return result
@@ -317,7 +375,8 @@ class Compiler:
         if not self.providers:
             raise RuntimeError("no LLM provider configured")
         if self.client is None:
-            self.client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=5.0))
+            self.client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=5.0),
+                                            limits=httpx.Limits(max_connections=64))
         # Best model first; spread load round-robin over keys serving the same model.
         self._rr += 1
         groups: dict = {}
@@ -328,20 +387,49 @@ class Compiler:
             k = self._rr % len(g)
             order.extend(g[k:] + g[:k])
         order.sort(key=lambda p: not p.available())
-        errs = []
-        for p in order:
-            if not p.available() and len(order) > 1:
-                errs.append(f"{p.name}: cooling down")
-                continue
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.5:
-                break
-            try:
-                async with p.sem:
-                    return await self._post(p, messages, remaining)
-            except Exception as e:
-                errs.append(f"{p.name}: {e!r}"[:300])
+        errs: list[str] = []
+        tasks: dict[asyncio.Task, Provider] = {}
+        queue = list(order)
+
+        def launch() -> bool:
+            while queue:
+                p = queue.pop(0)
+                if not p.available() and (tasks or queue or errs):
+                    errs.append(f"{p.name}: cooling down")
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.5:
+                    queue.clear()
+                    return False
+                tasks[asyncio.ensure_future(self._post_guarded(p, messages, remaining))] = p
+                return True
+            return False
+
+        launch()
+        try:
+            while tasks:
+                # hedge: if nothing answers within HEDGE_S, race the next provider too
+                done, _ = await asyncio.wait(tasks, timeout=HEDGE_S if queue else None,
+                                             return_when=asyncio.FIRST_COMPLETED)
+                if not done:
+                    launch()
+                    continue
+                for t in done:
+                    p = tasks.pop(t)
+                    try:
+                        return t.result()
+                    except Exception as e:
+                        errs.append(f"{p.name}: {e!r}"[:300])
+                if not tasks:
+                    launch()
+        finally:
+            for t in tasks:
+                t.cancel()
         raise RuntimeError("all providers failed: " + " | ".join(errs))
+
+    async def _post_guarded(self, p: Provider, messages: list, remaining: float) -> str:
+        async with p.sem:
+            return await self._post(p, messages, remaining)
 
     async def _post(self, p: Provider, messages: list, remaining: float) -> str:
         body = {
