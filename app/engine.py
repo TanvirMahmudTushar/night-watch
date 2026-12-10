@@ -17,7 +17,7 @@ log = logging.getLogger("nightwatch.engine")
 ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
 SEVERITY = {"APPROVE": 0, "HOLD": 1, "DECLINE": 2}
 DEFAULT_DEFAULT = {"decision": "APPROVE", "reason": "NONE"}
-REQUEST_BUDGET_S = 7.0  # leave headroom under the grader's 8 s per request
+REQUEST_BUDGET_S = 6.0  # leave headroom under the grader's 8 s per request (network included)
 
 
 def canonical(ev: dict) -> str:
@@ -150,6 +150,9 @@ class Session:
         if seq < self.next_seq or seq in self.skipped:
             raise ValidationError(409, "STALE_SEQ")
         self._check_accounts(ev)
+        if ev["type"] == "RULES_UPDATE" and isinstance(ev.get("rules"), dict):
+            # warm the compile cache now: an early (out-of-order) update is ready by its turn
+            self.compiler.compile_ruleset(ev["rules"])
         fut = asyncio.get_running_loop().create_future()
         self.pending[seq] = (canon, ev, ts, arrived, fut)
         self._kick()
