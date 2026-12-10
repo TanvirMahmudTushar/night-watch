@@ -31,10 +31,11 @@ PROVIDERS_DEF = [
     ("GROQ_API_KEY", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b"),
     ("CEREBRAS_API_KEY", "https://api.cerebras.ai/v1", "gpt-oss-120b"),
     ("OPENROUTER_API_KEY", "https://openrouter.ai/api/v1", "openai/gpt-oss-120b"),
-    ("GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash"),
+    ("GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.5-flash"),
     ("OPENAI_API_KEY", "https://api.openai.com/v1", "gpt-4.1"),
 ]
-DEFAULT_MODELS = {"GROQ": "openai/gpt-oss-120b,openai/gpt-oss-20b"}
+DEFAULT_MODELS = {"GROQ": "openai/gpt-oss-120b,openai/gpt-oss-20b",
+                  "GEMINI": "gemini-3.5-flash,gemini-3.5-flash-lite"}
 CHUNK = 10           # rules per LLM request
 OVERALL_S = 45.0     # keep trying this long in the background
 
@@ -54,13 +55,19 @@ def load_providers() -> list[Provider]:
     order = [x.strip().upper() for x in os.getenv("LLM_ORDER", "cerebras,groq,openrouter,gemini,openai").split(",")]
     rank = {f"{name}_API_KEY": i for i, name in enumerate(order)}
     for env, base, model in sorted(PROVIDERS_DEF, key=lambda d: rank.get(d[0], 99)):
-        key = os.getenv(env)
-        if key:
-            prefix = env.replace("_API_KEY", "")
-            # <PREFIX>_MODELS: comma list; each model has its own rate-limit bucket
-            models = os.getenv(prefix + "_MODELS") or os.getenv(prefix + "_MODEL") or DEFAULT_MODELS.get(prefix, model)
-            for m in [x.strip() for x in models.split(",") if x.strip()]:
-                out.append(Provider(f"{prefix.lower()}:{m}", os.getenv(prefix + "_BASE_URL", base), key, m))
+        prefix = env.replace("_API_KEY", "")
+        # <PREFIX>_API_KEYS: comma list of keys (one per team account); plus the single key
+        keys = [k.strip() for k in (os.getenv(prefix + "_API_KEYS") or "").split(",") if k.strip()]
+        if os.getenv(env) and os.getenv(env).strip() not in keys:
+            keys.insert(0, os.getenv(env).strip())
+        if not keys:
+            continue
+        # <PREFIX>_MODELS: comma list, best first; each key x model has its own rate-limit bucket
+        models = os.getenv(prefix + "_MODELS") or os.getenv(prefix + "_MODEL") or DEFAULT_MODELS.get(prefix, model)
+        for tier, m in enumerate(x.strip() for x in models.split(",") if x.strip()):
+            for i, key in enumerate(keys):
+                p = Provider(f"{prefix.lower()}{i + 1}:{m}", os.getenv(prefix + "_BASE_URL", base), key, m)
+                out.append(p)
     return out
 
 
@@ -311,9 +318,15 @@ class Compiler:
             raise RuntimeError("no LLM provider configured")
         if self.client is None:
             self.client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=5.0))
-        n = len(self.providers)
-        order = [self.providers[(self._rr + i) % n] for i in range(n)]
-        # Primary first: only rotate when the primary is cooling down.
+        # Best model first; spread load round-robin over keys serving the same model.
+        self._rr += 1
+        groups: dict = {}
+        for p in self.providers:
+            groups.setdefault((p.base, p.model), []).append(p)
+        order = []
+        for g in groups.values():
+            k = self._rr % len(g)
+            order.extend(g[k:] + g[:k])
         order.sort(key=lambda p: not p.available())
         errs = []
         for p in order:
@@ -340,6 +353,8 @@ class Compiler:
         if "gpt-oss" in p.model:
             body["reasoning_effort"] = os.getenv("REASONING_EFFORT", "low")
             body["seed"] = 7
+        elif "gemini" in p.model:
+            body["reasoning_effort"] = os.getenv("GEMINI_REASONING_EFFORT", "low")
         t0 = time.monotonic()
         r = await self.client.post(
             f"{p.base}/chat/completions", json=body,
@@ -357,8 +372,10 @@ class Compiler:
                 wait = 5.0
             p.cooldown_until = time.monotonic() + min(wait, 30.0)
             raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
+        if r.status_code in (401, 403, 404):  # bad key / retired model: stop wasting time on it
+            p.cooldown_until = time.monotonic() + 600.0
         if r.status_code >= 400:
-            raise RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
+            raise RuntimeError(f"HTTP {r.status_code}: {' '.join(r.text[:300].split())}")
         data = r.json()
         content = data["choices"][0]["message"].get("content") or ""
         log.info("llm %s %.2fs usage=%s", p.name, time.monotonic() - t0, data.get("usage"))
