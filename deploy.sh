@@ -10,6 +10,7 @@ python -m pip install -q --platform manylinux2014_x86_64 --only-binary=:all: --p
   --implementation cp --target "$WORK/vendor" -r requirements.txt
 (cd "$WORK" && python -c "import shutil; shutil.make_archive('../deploy', 'zip', '.')")
 az webapp deploy -g "$RG" -n "$APP" --src-path "$WORK/../deploy.zip" --type zip --async false || true
+az webapp restart -g "$RG" -n "$APP"   # no build step means no automatic restart: load the new code
 for i in $(seq 1 60); do
   c=$(curl -s -m 20 -o /dev/null -w "%{http_code}" "https://$APP.azurewebsites.net/health" || true)
   echo "health: $c"; [ "$c" = "200" ] && break; sleep 5
