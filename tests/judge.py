@@ -10,7 +10,7 @@
 * Every graded field is compared: status, decision, reason_codes, matched_rules, actions,
   balance_after and each facts value.
 
-usage: python tests/judge.py [BASE_URL] [NIGHTS] [SEED]
+usage: [JUDGE_SALT=word] python tests/judge.py [BASE_URL] [NIGHTS] [SEED]
 """
 from __future__ import annotations
 
@@ -41,6 +41,7 @@ BASE = (sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8000").rstrip("/
 NIGHTS = int(sys.argv[2]) if len(sys.argv) > 2 else 6
 SEED = int(sys.argv[3]) if len(sys.argv) > 3 else 2027
 DHAKA = timezone(timedelta(hours=6))
+SALT = os.getenv("JUDGE_SALT", "")  # set to force a cold compile of never-seen texts
 GRADED = ("decision", "reason_codes", "matched_rules", "actions", "balance_after")
 
 
@@ -55,7 +56,7 @@ def ruleset(rng: random.Random, version: str):
     rules = []
     for cid, text, when, then, stop in CASES:
         rules.append({"id": "R-" + cid, "priority": rng.randint(1, 30), "enabled": rng.random() > 0.15,
-                      "text": text, "compiled": {"when": when, "then": then, "stop": stop}})
+                      "text": f"{text} {SALT}".strip(), "compiled": {"when": when, "then": then, "stop": stop}})
     rng.shuffle(rules)
     return {"version": version, "default": {"decision": "APPROVE", "reason": "NONE"}, "rules": rules}
 
