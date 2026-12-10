@@ -273,3 +273,15 @@ def test_recompile_after_failure(monkeypatch):
         s, b = await n.send(transfer(n, 3, 6, 100))
         assert b["decision"] == "HOLD" and b["matched_rules"] == ["H"]      # recovered
     run(go())
+
+
+def test_undefined_event_fields_are_missing():
+    from app.facts import FactContext
+
+    class S:
+        history, fraud_payees = [], set()
+    ev = {"type": "TRANSFER", "seq": 4, "received_at": "x", "amount": 5, "customer": {"id": "C"}}
+    ctx = FactContext(S(), ev, 0, 10)
+    assert ctx.get("event.amount") == 5
+    assert ctx.get("event.received_at") is None and ctx.get("event.seq") is None
+    assert ctx.get("event.customer") is None and ctx.get("event.customer.id") == "C"
