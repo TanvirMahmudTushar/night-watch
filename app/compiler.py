@@ -50,7 +50,9 @@ class Provider:
 
 def load_providers() -> list[Provider]:
     out = []
-    for env, base, model in PROVIDERS_DEF:
+    order = [x.strip().upper() for x in os.getenv("LLM_ORDER", "cerebras,groq,openrouter,gemini,openai").split(",")]
+    rank = {f"{name}_API_KEY": i for i, name in enumerate(order)}
+    for env, base, model in sorted(PROVIDERS_DEF, key=lambda d: rank.get(d[0], 99)):
         key = os.getenv(env)
         if key:
             prefix = env.replace("_API_KEY", "")
