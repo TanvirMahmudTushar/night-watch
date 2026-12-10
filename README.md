@@ -72,18 +72,28 @@ compares them exactly with the expected rules. `gpt-oss-120b` at `low` reasoning
 
 ## Deploy (Azure App Service, Linux, Python 3.12, single instance)
 
+Live: `https://nightwatch-bytecity.azurewebsites.net` (Korea Central, B1, Always On).
+
 ```bash
-az webapp up --name <app> --resource-group <rg> --runtime "PYTHON:3.12" --sku B1
-az webapp config set -g <rg> -n <app> --always-on true \
-  --startup-file "python -m uvicorn app.main:app --host 0.0.0.0 --port 8000"
-az webapp config appsettings set -g <rg> -n <app> --settings GROQ_API_KEY=... SCM_DO_BUILD_DURING_DEPLOYMENT=true
+az webapp create -g <rg> -p <plan> -n <app> --runtime "PYTHON:3.12"
+az webapp config set -g <rg> -n <app> --always-on true --startup-file "python run.py"
+az webapp config appsettings set -g <rg> -n <app> --settings SCM_DO_BUILD_DURING_DEPLOYMENT=false \
+    ENABLE_ORYX_BUILD=false CEREBRAS_API_KEY=... GROQ_API_KEY=... GEMINI_API_KEY=...
+APP=<app> ./deploy.sh
 ```
-State is in memory, so run exactly **one** instance with one worker.
+`deploy.sh` ships the committed tree plus Linux wheels in `vendor/` (no server-side build, so a deploy takes
+about a minute and cannot fail on a build step), restarts the app and waits for `/health`. State is in memory, so
+run exactly **one** instance with one worker.
+
+**Pick the region carefully.** LLM providers geo-block some regions: from Azure *East Asia* (Hong Kong), Groq
+answers `403` and Gemini answers `User location is not supported`. At startup the service warms every provider
+(`GET /models`, no tokens) and logs any rejection, so a blocked region shows up in `GET /debug/log` immediately.
 
 ## Tech stack
-Python 3.12 · FastAPI + Uvicorn (asyncio) · httpx · Azure App Service (B1, Always On).
+Python 3.12 · FastAPI + Uvicorn (asyncio) · httpx · Azure App Service (B1, Always On, Korea Central).
 
 ## AI disclosure
-* **Runtime models:** `openai/gpt-oss-120b` (primary) and `gpt-oss-20b` served by Groq, with Google
-  `gemini-3.5-flash` / `gemini-3.5-flash-lite` as fallbacks. It is used only to translate rule texts into rule JSON.
+* **Runtime models:** `gpt-oss-120b` on Cerebras (primary), `openai/gpt-oss-120b` on Groq, Google
+  `gemini-3.5-flash` / `gemini-3.5-flash-lite`, and `gpt-oss-20b` on Groq as the last resort. Ranked by measured
+  accuracy on `tests/compile_eval.py`. It is used only to translate rule texts into rule JSON.
 * **Coding assistant:** Claude Code (Anthropic) helped write and test this code.
