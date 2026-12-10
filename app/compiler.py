@@ -238,7 +238,8 @@ class Compiler:
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
     def _load_cache(self):
-        for p in (Path(__file__).with_name("seed_cache.json"), self.cache_path):
+        for p in (Path(__file__).with_name("seed_cache.json"), Path("/home/data/nightwatch/compile_cache.json"),
+                  self.cache_path):
             try:
                 if p.exists():
                     data = json.loads(p.read_text(encoding="utf-8"))
@@ -251,18 +252,27 @@ class Compiler:
                 log.exception("could not read cache %s", p)
 
     def _save_cache(self, texts: dict[str, str]):
-        try:
-            existing = {}
-            if self.cache_path.exists():
-                existing = json.loads(self.cache_path.read_text(encoding="utf-8"))
-            for k, text in texts.items():
-                if k in self.cache:
-                    existing[k] = {"text": text, "rule": self.cache[k]}
-            tmp = self.cache_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(existing, ensure_ascii=False, indent=1), encoding="utf-8")
-            tmp.replace(self.cache_path)
-        except Exception:
-            log.exception("could not write cache")
+        import tempfile
+        candidates = [self.cache_path, Path("/home/data/nightwatch/compile_cache.json"),
+                      Path(tempfile.gettempdir()) / "nightwatch_compile_cache.json"]
+        for path in candidates:
+            try:
+                existing = {}
+                if path.exists():
+                    existing = json.loads(path.read_text(encoding="utf-8"))
+                for k, text in texts.items():
+                    if k in self.cache:
+                        existing[k] = {"text": text, "rule": self.cache[k]}
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name(path.name + ".tmp")
+                tmp.write_text(json.dumps(existing, ensure_ascii=False, indent=1), encoding="utf-8")
+                tmp.replace(path)
+                if path != self.cache_path:
+                    log.warning("cache path %s not writable; using %s", self.cache_path, path)
+                    self.cache_path = path
+                return
+            except Exception as e:
+                log.warning("could not write cache %s: %r", path, e)
 
     # ---- public API ----------------------------------------------------- #
     def compile_ruleset(self, raw: dict) -> asyncio.Task:
