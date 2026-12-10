@@ -81,7 +81,7 @@ Live: `https://nightwatch-bytecity.azurewebsites.net` (Korea Central, B1, Always
 az webapp create -g <rg> -p <plan> -n <app> --runtime "PYTHON:3.12"
 az webapp config set -g <rg> -n <app> --always-on true --startup-file "python run.py"
 az webapp config appsettings set -g <rg> -n <app> --settings SCM_DO_BUILD_DURING_DEPLOYMENT=false \
-    ENABLE_ORYX_BUILD=false CEREBRAS_API_KEY=... GROQ_API_KEY=... GEMINI_API_KEY=...
+    ENABLE_ORYX_BUILD=false CEREBRAS_API_KEY=...
 APP=<app> ./deploy.sh
 ```
 `deploy.sh` ships the committed tree plus Linux wheels in `vendor/` (no server-side build, so a deploy takes
@@ -96,7 +96,7 @@ answers `403` and Gemini answers `User location is not supported`. At startup th
 Python 3.12 · FastAPI + Uvicorn (asyncio) · httpx · Azure App Service (B1, Always On, Korea Central).
 
 ## AI disclosure
-* **Runtime models:** `gpt-oss-120b` on Cerebras (primary), `openai/gpt-oss-120b` on Groq, Google
-  `gemini-3.5-flash` / `gemini-3.5-flash-lite`, and `gpt-oss-20b` on Groq as the last resort. Ranked by measured
-  accuracy on `tests/compile_eval.py`. It is used only to translate rule texts into rule JSON.
+* **Runtime model:** `gpt-oss-120b` served by Cerebras. It is used only to translate rule texts into rule JSON
+  (18/18 on `tests/compile_eval.py`). Other OpenAI-compatible providers (Groq, Gemini, OpenRouter, OpenAI) are
+  supported as optional fallbacks by setting their keys, but none are configured in production.
 * **Coding assistant:** Claude Code (Anthropic) helped write and test this code.
