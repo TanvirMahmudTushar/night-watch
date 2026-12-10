@@ -38,7 +38,7 @@ DEFAULT_MODELS = {"GROQ": "openai/gpt-oss-120b,openai/gpt-oss-20b",
                   "GEMINI": "gemini-3.5-flash,gemini-3.5-flash-lite"}
 LINT_ATTEMPTS = 2     # attempts on which a lint finding triggers a retry
 HEDGE_S = float(os.getenv("HEDGE_S", "4.0"))  # start a parallel request on the next provider after this
-CHUNK = 10           # rules per LLM request
+CHUNK = int(os.getenv("CHUNK", "40"))  # rules per LLM request: one call per ruleset saves RPM/TPM quota
 OVERALL_S = 45.0     # keep trying this long in the background
 
 
@@ -474,6 +474,7 @@ class Compiler:
                         return t.result()
                     except Exception as e:
                         errs.append(f"{p.name}: {e!r}"[:300])
+                        log.warning("llm %s failed: %s", p.name, errs[-1])
                 if not tasks:
                     launch()
         finally:
@@ -507,11 +508,11 @@ class Compiler:
             ra = r.headers.get("retry-after")
             m = re.search(r"try again in (?:(\d+)m)?([\d.]+)s", r.text)
             try:
-                wait = float(ra) if ra else 5.0
+                wait = float(ra) if ra else 1.5
                 if m:
                     wait = int(m.group(1) or 0) * 60 + float(m.group(2))
             except ValueError:
-                wait = 5.0
+                wait = 1.5
             p.cooldown_until = time.monotonic() + min(wait, 30.0)
             raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
         if r.status_code in (401, 403, 404):  # bad key / retired model: stop wasting time on it
