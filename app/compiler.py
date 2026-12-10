@@ -21,7 +21,7 @@ from pathlib import Path
 
 import httpx
 
-from .keywords import ALIASES, DECISIONS, OPERATORS, REASONS
+from .keywords import ALIASES, DECISIONS, EVENT_FIELDS, KNOWN_FACTS, OPERATORS, REASONS
 from .prompt import SYSTEM_PROMPT
 
 log = logging.getLogger("nightwatch.compiler")
@@ -52,6 +52,18 @@ class Provider:
         return time.monotonic() >= self.cooldown_until
 
 
+MODEL_RANK = [x.strip() for x in os.getenv(
+    "MODEL_RANK", "gpt-oss-120b,gemini-3.5-flash,gemini-3.5-flash-lite,gpt-oss-20b").split(",") if x.strip()]
+
+
+def _quality(p: "Provider") -> int:
+    """Accuracy-first ordering (from tests/compile_eval.py); unknown models go last."""
+    for i, m in enumerate(MODEL_RANK):
+        if p.model.endswith(m):
+            return i
+    return len(MODEL_RANK)
+
+
 def load_providers() -> list[Provider]:
     out = []
     order = [x.strip().upper() for x in os.getenv("LLM_ORDER", "cerebras,groq,openrouter,gemini,openai").split(",")]
@@ -70,6 +82,7 @@ def load_providers() -> list[Provider]:
             for i, key in enumerate(keys):
                 p = Provider(f"{prefix.lower()}{i + 1}:{m}", os.getenv(prefix + "_BASE_URL", base), key, m)
                 out.append(p)
+    out.sort(key=_quality)  # accuracy first; stable, so family order breaks ties
     return out
 
 
@@ -104,6 +117,12 @@ def norm_cond(c, depth=0):
         if not isinstance(fact, str) or not fact:
             raise BadRule("leaf needs a fact name")
         fact = ALIASES.get(fact.strip(), fact.strip())
+        if fact not in KNOWN_FACTS and not fact.startswith("undefined."):
+            if "event." + fact in EVENT_FIELDS:          # "agent_id" -> "event.agent_id"
+                fact = "event." + fact
+            elif "f." + fact in KNOWN_FACTS:             # "out_count_10m" -> "f.out_count_10m"
+                fact = "f." + fact
+            fact = ALIASES.get(fact, fact)
         if op not in OPERATORS:
             raise BadRule(f"unknown operator {op!r}")
         value = _norm_value(c.get("value"))
@@ -184,6 +203,10 @@ def lint(text: str, rule: dict) -> list[str]:
     in_names = {int(x) for f in facts for x in re.findall(r"\d+", f)}
     implied = set().union(*(_IMPLIED.get(f, set()) for f in facts)) if facts else set()
     issues = []
+    for f in facts:
+        if f not in KNOWN_FACTS and not f.startswith("undefined."):
+            issues.append(f'fact "{f}" is not a keyword; use an exact keyword from the table, or '
+                          f'"undefined.<name>" if the text describes something the table does not define')
     quoted = [a or b for a, b in _QUOTE_RE.findall(text)]
     for q in quoted:
         if q not in strs:

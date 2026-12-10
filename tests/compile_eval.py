@@ -63,7 +63,8 @@ CASES = [
 def canon(x):
     if isinstance(x, dict):
         if "fact" in x:
-            return {"fact": x["fact"], "op": x["op"], "value": None if x["op"] == "is_missing" else x.get("value")}
+            f = "undefined.*" if x["fact"].startswith("undefined.") else x["fact"]  # any undefined name reads missing
+            return {"fact": f, "op": x["op"], "value": None if x["op"] == "is_missing" else x.get("value")}
         return {k: canon(v) for k, v in x.items()}
     if isinstance(x, list):
         return [canon(v) for v in x]
